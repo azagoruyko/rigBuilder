@@ -114,8 +114,8 @@ class HostClient:
         return self._send({"cmd": "executeCode", "code": code, "contextKey": contextKey})
 
     def resetContext(self, contextKey: str = "global") -> dict:
-        """Discard the saved execution context on the host."""
-        return self._send({"cmd": "resetContext", "contextKey": contextKey})
+        """Queue a context reset without waiting for a host reply."""
+        return self._pushCommand({"cmd": "resetContext", "contextKey": contextKey}, zmq.DONTWAIT)
 
     def switchWorkspace(self, name: str) -> dict:
         """Switch workspace on the host."""
@@ -124,6 +124,19 @@ class HostClient:
     # ------------------------------------------------------------------
     # Internal
     # ------------------------------------------------------------------
+
+    def _pushCommand(self, msg: dict, flags: int = 0) -> dict:
+        """Send a command while holding the PUSH socket lock."""
+        with self._lock:
+            if not self._running or self._push.closed:
+                return {"ok": False, "error": "connection stopping"}
+
+            try:
+                self._push.send_string(json.dumps(msg), flags=flags)
+            except zmq.ZMQError:
+                return {"ok": False, "error": "socket error during send"}
+
+        return {"ok": True}
 
     def _send(self, msg: dict, timeout_seconds: float = DEFAULT_RUN_TIMEOUT) -> dict:
         """Push *msg* to the server and block until a matching reply arrives on the SUB socket.
@@ -140,14 +153,9 @@ class HostClient:
 
         try:
             # --- 1. Push the command to the server ---
-            with self._lock:
-                if not self._running or self._push.closed:
-                    return {"ok": False, "error": "connection stopping"}
-                
-                try:
-                    self._push.send_string(json.dumps(msg))
-                except zmq.ZMQError:
-                    return {"ok": False, "error": "socket error during send"}
+            sent = self._pushCommand(msg)
+            if not sent["ok"]:
+                return sent
 
             # --- 2. Wait for the asynchronous reply ---
             if self.idleCallback:

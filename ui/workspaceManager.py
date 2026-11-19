@@ -187,6 +187,7 @@ class WorkspaceManagerDialog(QDialog):
         self._blockSettingsSignals = False
 
     def _onSettingChanged(self, key, value):
+        """Save a workspace setting and apply it if the workspace is active."""
         if self._blockSettingsSignals:
             return
 
@@ -198,13 +199,12 @@ class WorkspaceManagerDialog(QDialog):
             return
 
         setattr(ws.settings, key, value)
-        ws.save()
-
-        # update global settings as well
         if ws.folderPath() == settings.workspacePath:
             setattr(settings, key, value)
             if key == "persistContext":
                 hostExecutor.resetContext()
+
+        ws.save()
 
     def _onLineEditChanged(self, key, edit):
         ws = self.selectedWorkspace()

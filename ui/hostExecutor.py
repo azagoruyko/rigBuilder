@@ -114,17 +114,14 @@ class HostExecutor(QObject):
                 self.onError.emit(f"Failed to sync state from server: {e}", "")
         return None  # error already shown via streaming onError
 
-    @executionGate
-    def resetContext(self) -> bool:
-        """Discard accumulated variables on the connected host."""
+    def resetContext(self) -> None:
+        """Queue a context reset after any running host command."""
         if not self._conn:
-            return False
+            return
 
-        reply = self._conn.resetContext()
-        if not reply.get("ok"):
-            self.onError.emit(reply.get("error", "Failed to reset context"), "")
-
-        return reply.get("ok", False)
+        sent = self._conn.resetContext()
+        if not sent["ok"]:
+            self.onError.emit(sent["error"], "")
 
     @executionGate
     def switchWorkspace(self, name: str) -> bool:
