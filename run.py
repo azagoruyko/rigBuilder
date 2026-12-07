@@ -29,4 +29,9 @@ if __name__ == "__main__":
     zmqServer.setMainWindow(mainWindow)
 
     mainWindow.show()
-    sys.exit(app.exec())
+    try:
+        exitCode = app.exec()
+    finally:
+        zmqServer.close()
+
+    sys.exit(exitCode)
