@@ -15,8 +15,7 @@ from typing import Callable, Optional, Union, Any, TYPE_CHECKING
 
 from .. import __version__
 from ..core import workspace
-from ..ai import engine
-from ..ai.engine import isOllamaAvailable
+from .. import ai
 from .hostExecutor import hostExecutor
 from ..core import *
 from ..core.connectionManager import connectionManager
@@ -29,10 +28,9 @@ from ..core.utils import *
 from ..core.widgets import getAttributeFromValue, DEFAULT_WIDGETS_DATA
 from .widgets import TemplateWidgets, EditTextDialog, EditJsonDialog, TemplateWidget, AttributePreviewPopup
 from ..core.workspace import Workspace
-from .aichat import AIChatDialog
 from .apiBrowser import ApiBrowser
 from .diffBrowser import DiffBrowserDialog, calculateAttributesDiff, calculateModulesDiff, DiffBrowserDialogWithConfirm
-from .docBrowser import DocBrowser, DocGeneratorWorker, activeWorkers
+from .docBrowser import DocBrowser
 from .editor import CodeEditorWithNumbersWidget
 from .fileTracker import DirectoryWatcher
 from .moduleBrowser import (
@@ -3255,10 +3253,6 @@ class RigBuilderWindow(QFrame):
         self.syncBtn.setToolTip("Sync all modules (reset local changes)")
         self.syncBtn.clicked.connect(self._onSyncRequested)
 
-        self.aiChatBtn = QPushButton("🤖")
-        self.aiChatBtn.setToolTip("AI Chat (Ollama)")
-        self.aiChatBtn.clicked.connect(self._onOpenAIChat)
- 
         self.workspaceWidget = WorkspaceWidget(parent=self)
         self.workspaceWidget.workspaceChanged.connect(self._onWorkspaceChanged)
         self.workspaceWidget.aboutToChangeWorkspace.connect(self._onAboutToChangeWorkspace)
@@ -3276,9 +3270,6 @@ class RigBuilderWindow(QFrame):
         headerRow.addWidget(self.workspaceWidget)
         headerRow.addWidget(self.syncBtn)
         headerRow.addStretch()
-        if isOllamaAvailable():
-            headerRow.addWidget(self.aiChatBtn)
-            headerRow.addStretch()
         headerRow.addWidget(self.hostCombo)
         headerRow.addWidget(self.hostManageBtn)
         headerRow.addWidget(self.windowPinBtn)
@@ -3349,10 +3340,6 @@ class RigBuilderWindow(QFrame):
 
         self.progressBarWidget = MyProgressBar()
         self.progressBarWidget.hide()        
-
-        self.aiChatDialog = AIChatDialog(parent=self)
-        self.aiChatDialog.beforeSendMessage.connect(self.prepareContextForChat)
-
         # layout
 
         treeWithBtnWidget = QWidget()        
@@ -3407,7 +3394,7 @@ class RigBuilderWindow(QFrame):
 
         centerWindow(self)
 
-        self.moduleBrowser.modulesAutoReloadWatcher.setRoots([settings.modulesPath])
+        self.moduleBrowser.modulesAutoReloadWatcher.setRoots([settings.modulesPath, *settings.moduleDependenciesPaths])
 
         self._splitters = {
             "version": 4,
@@ -3564,19 +3551,6 @@ class RigBuilderWindow(QFrame):
         dialog.hostsChanged.connect(self._refreshHostCombo)
         dialog.exec()
 
-    def prepareContextForChat(self):
-        """Prepare tools for AI to avoid threading issues."""
-        m = self.treeWidget.currentModule()
-        editor = self.codeEditorWidget.editorWidget
-        
-        self.aiChatDialog.aiToolsContext = {
-            "code": editor.toPlainText(),
-            "selectedCode":editor.textCursor().selectedText(),
-            "host":self.hostCombo.currentData(),
-            "workspace":self.workspaceWidget.currentWorkspace().name,
-            "selectedModule":m
-        }
-
     def _onModuleFileChanged(self, path):
         if not os.path.isfile(path):
             return
@@ -3589,12 +3563,6 @@ class RigBuilderWindow(QFrame):
             return
 
         logger.warning(f"Module is updated on disk: {relpath} ({uid[:8]})")
-
-    def _onOpenAIChat(self):
-        """Open the AI Chat dialog."""
-        self.aiChatDialog.show()
-        self.aiChatDialog.raise_()
-        self.aiChatDialog.activateWindow()
 
     def pinWindow(self, state: bool):
         """Toggle 'Stay on Top' window flag."""
@@ -3864,16 +3832,14 @@ class RigBuilderWindow(QFrame):
             ws.settings.modulesPath, ws.settings.moduleDependenciesPaths
         )
         self.flushUndo()
-        self.aiChatDialog.loadChat()
         self._updateAutoSaveInterval()
         self._refreshHostCombo()
-        self.moduleBrowser.modulesAutoReloadWatcher.setRoots([ws.settings.modulesPath])
+        self.moduleBrowser.modulesAutoReloadWatcher.setRoots([ws.settings.modulesPath, *ws.settings.moduleDependenciesPaths])
         self.moduleBrowser.refreshModules()
 
         hostExecutor.switchWorkspace(ws.name)
 
         logger.info(f"Workspace changed: {ws.name}")
-        QTimer.singleShot(0, self._checkOllamaModels)
 
     def _onWorkspaceSettingsUpdated(self):
         """Refresh module trackers after workspace settings are edited."""
@@ -3883,27 +3849,8 @@ class RigBuilderWindow(QFrame):
         self.attributesTreeView._attrModel.moduleTracker.setModulesPath(
             settings.modulesPath, settings.moduleDependenciesPaths
         )
+        self.moduleBrowser.modulesAutoReloadWatcher.setRoots([settings.modulesPath, *settings.moduleDependenciesPaths])
         self.moduleBrowser.refreshModules()
-
-    def _checkOllamaModels(self):
-        """Log missing configured models when a workspace becomes active."""
-        if not isOllamaAvailable():
-            return
-
-        try:
-            missing = engine.getMissingOllamaModels(settings.ollamaModel, settings.ollamaEmbeddingModel)
-        except Exception as e:
-            logger.warning(f"Could not check Ollama models: {e}")
-            return
-
-        if missing:
-            details = "; ".join(
-                f"{purpose}: {name}" for purpose, name in missing
-            )
-            logger.warning(
-                f"Ollama models are not installed: {details}. "
-                "Check the names in Workspace Settings, or pull published models with ollama pull <name>."
-            )
 
     def _refreshModuleReferences(self):
         """Refresh tracked module references after the module browser reloads."""
@@ -4068,30 +4015,38 @@ class RigBuilderWindow(QFrame):
             QMessageBox.warning(self, "Rig Builder", "Module has no run code and no children documentation to analyze.")
             return
 
+        sections = []
+        if code:
+            sections.append(f"Module Code:\n{code}")
+
+        if childrenDocsStr:
+            sections.append(f"Children Modules Documentation:\n{childrenDocsStr}")
+
+        workspacePath = settings.workspacePath
         self.docBrowser.setGenerating(True)
-        
-        # Create worker without parent so it's not destroyed with the widget
-        worker = DocGeneratorWorker(code, childrenDocsStr)
-        activeWorkers.append(worker)
-        
-        def onFinished(summary: str):
-            if worker in activeWorkers:
-                activeWorkers.remove(worker)
-            self.docBrowser.setGenerating(False)
-            if summary:
-                module.setDoc(summary)
-                # Only refresh UI if this module is still selected
-                current = self.treeWidget.currentModule()
-                if current == module:
-                    self.docBrowser.setDoc(summary)
-            else:
-                QMessageBox.warning(self, "Rig Builder", "AI failed to generate documentation.")
-                current = self.treeWidget.currentModule()
-                if current == module:
+        worker = TaskWorker(ai.task("doc_generator", "\n\n".join(sections)))
+
+        def onSuccess(summary: str):
+            """Apply the documentation to the module in the originating workspace."""
+            if settings.workspacePath != workspacePath:
+                return
+
+            module.setDoc(summary)
+            if self.treeWidget.currentModule() == module:
+                self.docBrowser.setDoc(summary)
+
+        def onFailure(error: Exception):
+            """Restore the displayed documentation and show the request error."""
+            if settings.workspacePath == workspacePath:
+                if self.treeWidget.currentModule() == module:
                     self.docBrowser.setDoc(module.doc())
 
-        worker.finished.connect(onFinished)
-        worker.start()
+                QMessageBox.warning(self, "Generate Documentation", ai.errorMessage(error))
+
+        worker.succeeded.connect(onSuccess)
+        worker.failed.connect(onFailure)
+        worker.finished.connect(partial(self.docBrowser.setGenerating, False))
+        worker.launch()
 
     def closeEvent(self, event):
         self.saveAppSettings()

@@ -13,12 +13,9 @@ from ..core.uidManager import UidManager
 from ..core.utils import relativePath
 from ..core.settings import settings
 from ..core.gitrepo import GitRepo
-from .utils import centerWindow
+from .utils import TaskWorker, centerWindow
 from .diffBrowser import DiffBrowserDialog
 from .. import ai
-from ..ai import engine
-
-activeWorkers = []
 
 GIT_INSTALL_URL = "https://git-scm.com/downloads"
 HISTORY_LINK_SCHEME = "history"
@@ -188,24 +185,6 @@ def buildHistoryHtml(filterText: str = "") -> str:
 # --- UI ---
 
 
-class CommitMessageWorker(QThread):
-    """Background worker to fetch AI-generated commit message summary."""
-    finished = Signal(str)
-
-    def __init__(self, diffText: str, parent=None):
-        super().__init__(parent)
-        self.diffText = diffText
-
-    def run(self):
-        try:
-            import asyncio
-            summary = asyncio.run(ai.run("diff_summary", self.diffText))
-            self.finished.emit(summary)
-        except Exception as e:
-            print(f"Error summarizing diff for commit: {e}")
-            self.finished.emit("")
-
-
 class ModuleHistoryBrowser(QWidget):
     """Widget with filter and text browser showing module history (git log). Emits linkClicked(url) for link handling."""
 
@@ -367,35 +346,38 @@ class ModuleHistoryBrowser(QWidget):
         genButton.setToolTip("Generate commit message from changes using AI")
         hLayout.addWidget(genButton)
 
-        if not historyEnabled or not diffText or not engine.isOllamaAvailable():
+        if not historyEnabled or not diffText.strip():
             genButton.hide()
 
         if historyEnabled:
             layout.addLayout(hLayout)
 
-        # We need to keep a reference to the worker so it doesn't get garbage collected
-        dlg._worker = None
+        errorLabel = QLabel()
+        errorLabel.setTextFormat(Qt.PlainText)
+        errorLabel.setWordWrap(True)
+        errorLabel.hide()
+        layout.addWidget(errorLabel)
 
         def onGenerate():
+            """Request a commit message while keeping manual editing available."""
             genButton.setEnabled(False)
-            genButton.setText("⌛ Generating...")
-            
-            # Create worker without parent so it's not destroyed with the dialog
-            dlg._worker = CommitMessageWorker(diffText)
-            
-            # Keep alive in global list
-            activeWorkers.append(dlg._worker)
-            dlg._worker.finished.connect(lambda: activeWorkers.remove(dlg._worker))
-            
-            dlg._worker.finished.connect(onFinished)
-            dlg._worker.start()
+            genButton.setText("Generating...")
+            errorLabel.hide()
+            worker = TaskWorker(ai.task("diff_summary", diffText))
+            worker.succeeded.connect(lineEdit.setText)
+            worker.failed.connect(onFailed)
+            worker.finished.connect(onFinished)
+            worker.launch()
 
-        def onFinished(summary: str):
+        def onFailed(error: Exception):
+            """Show the provider or setup error in the save dialog."""
+            errorLabel.setText(ai.errorMessage(error))
+            errorLabel.show()
+
+        def onFinished():
+            """Reenable generation after the request completes."""
             genButton.setEnabled(True)
             genButton.setText("✨ Generate")
-            if summary:
-                lineEdit.setText(summary)
-                lineEdit.setFocus()
 
         genButton.clicked.connect(onGenerate)
 

@@ -3,8 +3,42 @@ import sys
 import re
 from contextlib import contextmanager
 
-from typing import Optional
+from typing import Callable, Optional
 from .qt import *
+
+
+_activeWorkers = set()
+
+
+class TaskWorker(QThread):
+    """Run a callable in the background and signal its result or exception."""
+
+    succeeded = Signal(object)
+    failed = Signal(object)
+
+    def __init__(self, task: Callable):
+        """Keep the task until the thread starts."""
+        super().__init__()
+        self._task = task
+
+    def launch(self):
+        """Keep the thread alive until the task has completed."""
+        _activeWorkers.add(self)
+        self.finished.connect(lambda: _activeWorkers.discard(self))
+        self.finished.connect(self.deleteLater)
+        # Qt must finish the thread before Python releases the remaining workers.
+        QCoreApplication.instance().aboutToQuit.connect(self.wait)
+        self.start()
+
+    def run(self):
+        """Emit the result or pass the exception to the caller."""
+        try:
+            result = self._task()
+        except Exception as error:
+            self.failed.emit(error)
+        else:
+            self.succeeded.emit(result)
+
 
 def getFontWidth(fontMetrics, text: str) -> int:
     """Get text width using appropriate method for Qt version."""

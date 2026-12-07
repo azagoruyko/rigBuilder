@@ -2,15 +2,11 @@ from __future__ import annotations
 
 import os
 import difflib
-import asyncio
 from ..core import Attribute, Module
 from .qt import *
-from .utils import centerWindow
+from .utils import TaskWorker, centerWindow
 from ..core.logger import logger
 from .. import ai
-from ..ai import engine
-
-activeWorkers = []
 
 
 def calculateModulesDiff(modules: list[Module], paths: list[str] | None = None) -> str:
@@ -225,24 +221,6 @@ class DiffHighlighter(QSyntaxHighlighter):
             self.setFormat(0, len(text), self.defaultFormat)
 
 
-class DiffDescriptionWorker(QThread):
-    """Background worker to fetch AI-generated diff summary."""
-    finished = Signal(str)
-
-    def __init__(self, diffText: str, parent=None):
-        super().__init__(parent)
-        self.diffText = diffText
-
-    def run(self):
-        try:
-            # Run the async ai.run in a new event loop for this thread
-            summary = asyncio.run(ai.run("diff_description", self.diffText))
-            self.finished.emit(summary)
-        except Exception as e:
-            print(f"Error analyzing diff: {e}")
-            self.finished.emit("")
-
-
 class DiffBrowserWidget(QWidget):
     """Widget showing inline unified diff with git-style coloring."""
 
@@ -261,7 +239,8 @@ class DiffBrowserWidget(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.worker = None
+        self._summaryPending = False
+        self._summaryReady = False
 
         lines = diffText.splitlines()
         self.changeBlocks = [index for index, line in enumerate(lines) if line.startswith("@@")]
@@ -287,6 +266,7 @@ class DiffBrowserWidget(QWidget):
         layout.addWidget(self.textEdit, 1)
 
         self.aiButton = QPushButton("AI summary ▸")
+        self.aiButton.setToolTip("Summarize this diff using the active LLM profile")
         self.aiButton.setCheckable(True)
         self.aiButton.toggled.connect(self.toggleAiSummary)
         layout.addWidget(self.aiButton)
@@ -298,29 +278,34 @@ class DiffBrowserWidget(QWidget):
         self.aiText.hide()
         layout.addWidget(self.aiText)
 
-        if not engine.isOllamaAvailable() or not diffText.strip():
-            self.aiButton.hide()
-        else:
-            worker = DiffDescriptionWorker(diffText)
-            worker.finished.connect(self._onAiFinished)
-            activeWorkers.append(worker)
-            worker.finished.connect(lambda: activeWorkers.remove(worker))
-            worker.start()
-            self.worker = worker
+        self.aiButton.setVisible(bool(diffText.strip()))
+        self._diffText = diffText
 
     def toggleAiSummary(self, visible: bool):
-        """Expand or collapse the optional AI summary."""
-        self.aiButton.setText("AI summary ▾" if visible else "AI summary ▸")
+        """Expand the summary and request it when first opened."""
+        self.aiButton.setText("AI summary " + ("▾" if visible else "▸"))
         self.aiText.setVisible(visible)
+        if not visible or self._summaryReady or self._summaryPending:
+            return
+
+        self.aiText.clear()
+        self._summaryPending = True
+        worker = TaskWorker(ai.task("diff_description", self._diffText))
+        worker.succeeded.connect(self._onAiFinished)
+        worker.failed.connect(self._onAiFailed)
+        worker.launch()
 
     def _onAiFinished(self, summary: str):
-        if summary:
-            self.aiText.setMarkdown(summary)
-            self.aiText.setStyleSheet("color: #c8cfdb; background-color: #2b313b; border: none;") # Normal color once finished
-        else:
-            self.aiButton.hide()
-            self.aiText.hide()
-        self.worker = None
+        """Show the returned summary and keep it for this diff."""
+        self._summaryPending = False
+        self._summaryReady = True
+        self.aiText.setMarkdown(summary)
+        self.aiText.setStyleSheet("color: #c8cfdb; background-color: #2b313b; border: none;")
+
+    def _onAiFailed(self, error: Exception):
+        """Show an error and let the user retry by reopening the summary."""
+        self._summaryPending = False
+        self.aiText.setPlainText(ai.errorMessage(error))
 
 
 class DiffBrowserDialog(QDialog):

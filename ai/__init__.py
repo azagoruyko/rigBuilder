@@ -1,29 +1,19 @@
-from typing import Union
-from . import diff_description
-from . import diff_summary
-from . import summarizer
-from . import doc_generator
+from collections.abc import Callable
+from functools import partial
+
+from . import diff_description, diff_summary, doc_generator
+from .engine import completionForProfile, errorMessage
+from ..core.settings import settings
 
 
-async def run(command: str, inputText: str) -> Union[str, dict]:
-    """
-    Unified entry point for AI commands.
-    
-    Args:
-        command: The command name (e.g., 'doc_generator', 'diff_summary', etc.)
-        inputText: The input text to process.
-        
-    Returns:
-        Union[str, dict]: The result of the AI command.
-    """
-    commands = {
-        "diff_description": diff_description.run,
-        "diff_summary": diff_summary.run,
-        "summarizer": summarizer.run,
-        "doc_generator": doc_generator.run,
-    }
-    
-    if command not in commands:
-        raise ValueError(f"Unknown AI command: {command}")
-        
-    return await commands[command](inputText)
+_COMMANDS = {
+    "diff_description": diff_description.run,
+    "diff_summary": diff_summary.run,
+    "doc_generator": doc_generator.run,
+}
+
+
+def task(command: str, inputText: str) -> Callable[[], str]:
+    """Prepare a background AI job using the active profile."""
+    runner = _COMMANDS[command]
+    return partial(runner, inputText, completionForProfile(settings.llmProfile))

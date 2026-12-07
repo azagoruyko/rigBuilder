@@ -1,5 +1,8 @@
 import os
-from .. import engine
+
+from ..engine import AiError
+
+MAX_DOC_CHUNK_CHARS = 48_000
 
 PROMPT_FILE = os.path.join(os.path.dirname(__file__), 'prompt.md')
 
@@ -12,7 +15,7 @@ def getChunks(text: str, maxChars: int = None):
     Splits input text/code into logical chunks based on block structure and max limit.
     """
     if maxChars is None:
-        maxChars = engine.getMaxChars()
+        maxChars = MAX_DOC_CHUNK_CHARS
 
     lines = text.splitlines()
     chunks = []
@@ -95,45 +98,30 @@ def stripCodeBlocks(text: str) -> str:
     return text
 
 
-async def run(inputText: str) -> str:
-    """
-    Generates module documentation by analyzing code and child docs.
-    Supports chunking if input size exceeds max character limits.
-    """
-    if not inputText or not inputText.strip():
-        return "Could not generate documentation."
-
+def run(inputText: str, complete) -> str:
+    """Generate documentation, summarizing source in chunks when needed."""
     chunks = getChunks(inputText)
+    chunks = [chunk[offset:offset + MAX_DOC_CHUNK_CHARS]
+              for chunk in chunks for offset in range(0, len(chunk), MAX_DOC_CHUNK_CHARS)]
 
-    if len(chunks) <= 1:
-        print("Generating documentation...")
-        summary = await engine.chat(
-            messages=[
-                {'role': 'system', 'content': PROMPT_TEMPLATE.strip()},
-                {'role': 'user', 'content': inputText}
-            ]
-        )
-        return stripCodeBlocks(summary) if summary else "Could not generate documentation."
+    if not chunks:
+        raise AiError("There is no module content to document.")
 
-    # Multi-chunk processing: summarize each chunk, then synthesize into final doc
-    chunkSummaries = []
-    for i, chunk in enumerate(chunks):
-        print(f"Summarizing chunk {i+1}/{len(chunks)}...")
-        chunkSummary = await engine.chat(
-            messages=[
-                {'role': 'system', 'content': "Analyze this portion of code/documentation and describe its functional purpose, inputs used, and outputs generated."},
-                {'role': 'user', 'content': chunk}
-            ]
-        )
-        if chunkSummary:
-            chunkSummaries.append(f"### Chunk {i+1} Summary\n{chunkSummary}")
+    if len(chunks) == 1:
+        source = chunks[0]
+    else:
+        chunkSummaries = []
+        for index, chunk in enumerate(chunks, 1):
+            summary = complete(
+                "Describe the functional purpose, inputs, and outputs of this portion of the module.",
+                chunk,
+            )
+            chunkSummaries.append(f"### Chunk {index} Summary\n{summary}")
 
-    combinedText = "\n\n".join(chunkSummaries)
-    print("Generating final overall documentation...")
-    summary = await engine.chat(
-        messages=[
-            {'role': 'system', 'content': PROMPT_TEMPLATE.strip()},
-            {'role': 'user', 'content': combinedText}
-        ]
-    )
-    return stripCodeBlocks(summary) if summary else "Could not generate documentation."
+        source = "\n\n".join(chunkSummaries)
+
+    doc = stripCodeBlocks(complete(PROMPT_TEMPLATE.strip(), source))
+    if not doc:
+        raise AiError("The model returned empty documentation.")
+
+    return doc

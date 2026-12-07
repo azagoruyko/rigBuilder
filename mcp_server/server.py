@@ -148,18 +148,17 @@ def get_active_module_tree() -> str:
 
 @mcp.tool()
 def query_module(query: str, k: int = 5) -> str:
-    """Semantically search for existing workspace modules using natural language.
-    Useful for finding a module if you don't know the exact name (e.g. 'an arm setup', 'IK solver').
+    """Search workspace module names, relative paths, and documentation.
+    Use a module name or keywords such as 'skin layers' or 'IK solver'.
     Args:
-        query: Natural language query describing what you're looking for.
+        query: A module name, path, or search keywords.
         k: Maximum number of results to return.
     """
-    res = get_client().send_request("query_module", query=query, k=k)
+    res = get_client().send_request("query_module", timeoutMs=30_000, query=query, k=k)
     if res.get("error"):
         return res.get("error")
 
     results = res.get("results", [])
-    results = [r for r in results if r['score'] > 0.5]
     if not results:
         return "No modules found matching the query."
         

@@ -1,7 +1,14 @@
-import zmq
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+
+import zmq
 from PySide6.QtCore import QObject, QTimer, QPersistentModelIndex
 from PySide6.QtGui import QTextCursor
+
+from ..core.moduleSearch import searchModules
+from ..core.settings import settings
+from ..core.uidManager import UidManager
 
 ZMQ_PORT = 51607
 
@@ -70,15 +77,11 @@ class RigBuilderAPI:
         return {"tree": module_data(rootModule)}
 
     @classmethod
-    def query_module(cls, req):
-        """Search for modules by name"""
+    def query_module(cls, req, *, paths=None, roots=None):
+        """Search for modules by name, path, and documentation."""
         query = req.get("query", "")
         k = req.get("k", 5)
-        indexer = cls.mainWindow.moduleBrowser.indexer
-        
-        import asyncio
-        import os
-        results = asyncio.run(indexer.search(query, k=k))
+        results = searchModules(query, k=k, paths=paths, roots=roots)
         
         return {
             "results": [
@@ -466,6 +469,9 @@ class RigBuilderAPI:
 class ZmqServer(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.mainWindow = None
+        self._searchFuture = None
+        self._searchExecutor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ModuleSearch")
         self.context = zmq.Context()
         self.socket = self.context.socket(zmq.REP)
         self.socket.setsockopt(zmq.LINGER, 0)
@@ -478,12 +484,13 @@ class ZmqServer(QObject):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll_zmq)
         self.timer.start(100) # Poll every 100ms
-        
-        self.mainWindow = None
 
     def close(self):
+        """Stop polling and release the search executor and ZeroMQ resources."""
         if hasattr(self, 'timer') and self.timer.isActive():
             self.timer.stop()
+
+        self._searchExecutor.shutdown(wait=False, cancel_futures=True)
         if hasattr(self, 'socket') and self.socket:
             self.socket.close()
         if hasattr(self, 'context') and self.context:
@@ -494,23 +501,45 @@ class ZmqServer(QObject):
         RigBuilderAPI.mainWindow = mainWindow
 
     def _poll_zmq(self):
-        try:
-            message = self.socket.recv_string(flags=zmq.NOBLOCK)
-        except zmq.Again:
+        """Handle a request or send the result of a pending search."""
+        future = self._searchFuture
+        if future is None:
+            try:
+                message = self.socket.recv_string(flags=zmq.NOBLOCK)
+            except zmq.Again:
+                return
+        elif not future.done():
+            # A REP socket must send its reply before receiving another request.
             return
-            
+
         try:
-            req = json.loads(message)
-            if self.mainWindow:
-                self.mainWindow.mcpLabel.showTool(req.get("action"))
-            resp = self._handle_request(req)
+            if future is not None:
+                self._searchFuture = None
+                resp = future.result()
+            else:
+                req = json.loads(message)
+                action = req.get("action")
+                if self.mainWindow:
+                    self.mainWindow.mcpLabel.showTool(action)
+
+                    if action == "query_module":
+                        self._searchFuture = self._searchExecutor.submit(
+                            RigBuilderAPI.query_module,
+                            req,
+                            paths=tuple(UidManager.uids().values()),
+                            roots=(settings.modulesPath, *settings.moduleDependenciesPaths),
+                        )
+                        return
+
+                resp = self._handle_request(req)
+
             self.socket.send_string(json.dumps({"status": "success", "data": resp}))
         except Exception as e:
             import traceback
             traceback.print_exc()
             self.socket.send_string(json.dumps({"status": "error", "message": str(e)}))
         finally:
-            if self.mainWindow:
+            if self.mainWindow and self._searchFuture is None:
                 self.mainWindow.mcpLabel.finishTool()
 
     def _handle_request(self, req: dict) -> dict:

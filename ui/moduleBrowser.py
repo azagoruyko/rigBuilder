@@ -4,87 +4,23 @@ from __future__ import annotations
 
 import os
 import subprocess
-import xml.etree.ElementTree as ET
+from functools import partial
 from typing import Optional
 import markdown
-import asyncio
 
 from .docBrowser import DocBrowser
 from .qt import *
+from .utils import TaskWorker
 from ..core.uidManager import UidManager
 from ..core.settings import settings, MODULE_EXTS, RIG_BUILDER_PATH, RIG_BUILDER_USER_PATH
 from ..core.utils import relativePath
 from ..core.logger import logger
 from .fileTracker import DirectoryWatcher
-from ..core.moduleIndexer import ModuleIndexer
+from ..core.moduleSearch import getModuleDoc, searchModules
 
-_docCache = {}  # path: (mtime, content)
 RECENT_MODULES_KEY = "moduleBrowser/recentModules"
 RECENT_MODULES_LIMIT = 10
 FOLDER_COLORS_KEY = "moduleBrowser/folderColors"
-
-
-def getDocFromFile(path: str) -> str:
-    """Fetch doc content from file with caching based on mtime."""
-    if not os.path.exists(path):
-        return ""
-
-    mtime = os.path.getmtime(path)
-    if path in _docCache:
-        cachedMtime, content = _docCache[path]
-        if cachedMtime == mtime:
-            return content
-
-    try:
-        tree = ET.parse(path)
-    except (OSError, ET.ParseError):
-        logger.exception(f"Failed to read module documentation: {path}")
-        return ""
-
-    root = tree.getroot()
-    docEl = root.find("doc")
-    content = (docEl.text or "") if docEl is not None else ""
-
-    _docCache[path] = (mtime, content)
-    return content
-
-
-# ---------------------------------------------------------------------------
-# Background Workers for AI
-# ---------------------------------------------------------------------------
-
-class SearchWorker(QThread):
-    searchFinished = Signal(str, list)
-
-    def __init__(self, indexer: ModuleIndexer, query: str, k: int = 5):
-        super().__init__()
-        self.setObjectName(f"SearchWorker_{query[:10]}")
-        self.indexer = indexer
-        self.query = query
-        self.k = k
-
-    def run(self):
-        try:
-            results = asyncio.run(self.indexer.search(self.query, k=self.k))
-            self.searchFinished.emit(self.query, results)
-        except Exception as e:
-            logger.error(f"Semantic Search Error: {e}")
-            self.searchFinished.emit(self.query, [])
-
-
-class IndexWorker(QThread):
-    def __init__(self, indexer: ModuleIndexer):
-        super().__init__()
-        self.setObjectName("IndexWorker")
-        self.indexer = indexer
-
-    def run(self):
-        try:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            loop.run_until_complete(self.indexer.indexModules())
-        except Exception as e:
-            logger.error(f"Background Indexing Error: {e}")
 
 
 def getCategoryColor(category: str) -> Optional[str]:
@@ -152,7 +88,7 @@ def getModuleFolderColor(filepath: str) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 class ModuleCardWidget(QWidget):
-    def __init__(self, name: str, filepath: str, score: float = 0.0, parent=None, dependencyPath: str = ""):
+    def __init__(self, name: str, filepath: str, parent=None, dependencyPath: str = ""):
         super().__init__(parent)
         self.name = name
         self.filepath = filepath
@@ -170,10 +106,6 @@ class ModuleCardWidget(QWidget):
 
         headerLayout.addWidget(self.nameLabel)
         headerLayout.addStretch()
-
-        if 0.0 < score < 1.0:
-            self.scoreLabel = QLabel(f"{score:.0%}")
-            headerLayout.addWidget(self.scoreLabel)
 
         layout.addLayout(headerLayout)
 
@@ -244,13 +176,9 @@ class ModuleBrowser(QDialog):
 
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
 
-        self.indexer = ModuleIndexer()
-        self.semanticResults = []
+        self.searchResults = None
         self._dependencyCategoryPaths = {}
-        self._indexWorker = None
-        self._indexRefreshPending = False
         self._currentSearchWorker = None
-        self._activeThreads = set()
 
         # Dialog main layout
         self.dialogLayout = QVBoxLayout(self)
@@ -278,7 +206,7 @@ class ModuleBrowser(QDialog):
 
         # Header: search widget
         self.searchWidget = QLineEdit()
-        self.searchWidget.setPlaceholderText("Search modules...")
+        self.searchWidget.setPlaceholderText("Search name, path, or docs...")
         self.searchWidget.textChanged.connect(self._onMaskTextChanged)
         self.searchWidget.returnPressed.connect(self.addSelectedModule)
         contentLayout.addWidget(self.searchWidget)
@@ -339,11 +267,7 @@ class ModuleBrowser(QDialog):
         # Setup Timers
         self.searchTimer = QTimer(self)
         self.searchTimer.setSingleShot(True)
-        self.searchTimer.timeout.connect(self._runSemanticSearch)
-
-        self.indexTimer = QTimer(self)
-        self.indexTimer.setSingleShot(True)
-        self.indexTimer.timeout.connect(self._doIndexing)
+        self.searchTimer.timeout.connect(self._runModuleSearch)
 
         # Install event filter on search widget to intercept Up/Down arrows
         self.searchWidget.installEventFilter(self)
@@ -378,53 +302,16 @@ class ModuleBrowser(QDialog):
                 return True
         return super().eventFilter(watched, event)
 
-    def _launchThread(self, worker: QThread):
-        """Safely start a thread and keep a reference until it finishes."""
-        if not worker.objectName():
-            worker.setObjectName(worker.__class__.__name__)
-        self._activeThreads.add(worker)
-        worker.finished.connect(lambda *_: self._activeThreads.discard(worker))
-        worker.finished.connect(worker.deleteLater)
-        worker.start()
-
-    def _startIndexing(self):
-        """Schedule background indexing with a debounce."""
-        self.indexTimer.start(100)
-
-    def _doIndexing(self):
-        """Actual background indexing trigger."""
-        if self._indexWorker:
-            try:
-                if self._indexWorker.isRunning():
-                    self._indexRefreshPending = True
-                    return
-            except RuntimeError:
-                self._indexWorker = None
-
-        self._indexWorker = IndexWorker(self.indexer)
-        self._indexWorker.finished.connect(self._onIndexingFinished)
-        self._launchThread(self._indexWorker)
-
-    def _onIndexingFinished(self):
-        """Run a refresh requested while indexing was already in progress."""
-        self._indexWorker = None
-        if self._indexRefreshPending:
-            self._indexRefreshPending = False
-            self._startIndexing()
-
     def refreshModules(self):
-        """Syncs modules, trigger indexing, and rebuild the UI list."""
+        """Sync module paths and refresh the current category and search."""
         self.modulesList.setCurrentRow(-1)
         self.docBrowser.setDoc("")
 
         UidManager.sync()
 
-        self.indexer.filePath = os.path.join(settings.workspacePath, "moduleIndex.json")
-        self.indexer.refresh()
-        self._startIndexing()
-
+        self.searchResults = None
         self._rebuildCategoryList()
-        self._rebuildModulesList()
+        self._runModuleSearch()
         self.modulesReloaded.emit()
 
     def _rebuildCategoryList(self):
@@ -604,7 +491,7 @@ class ModuleBrowser(QDialog):
     def _rebuildModulesList(self):
         catItem = self.categoryList.currentItem()
         selectedCategory = catItem.data(0, Qt.UserRole) if catItem else None
-        searchQuery = self.searchWidget.text().strip().lower()
+        searchQuery = self.searchWidget.text().strip().casefold()
 
         # Save current module selection
         curItem = self.modulesList.currentItem()
@@ -642,14 +529,18 @@ class ModuleBrowser(QDialog):
 
         # 2. Search Filter & Sort
         if searchQuery:
-            scores = {os.path.normpath(p).lower(): s for p, s in self.semanticResults if p}
             scored = []
-            for m in modules:
-                score = 1.0 if searchQuery in m["name"].lower() else scores.get(os.path.normpath(m["filepath"]).lower(), 0.0)
-                if score >= 0.5:
-                    m["score"] = score
-                    scored.append(m)
-            modules = sorted(scored, key=lambda m: (-m["score"], m["name"].lower()))
+            for module in modules:
+                if self.searchResults is None:
+                    score = 1.0 if searchQuery in module["name"].casefold() else 0.0
+                else:
+                    score = self.searchResults.get(module["filepath"], 0.0)
+
+                if score:
+                    module["score"] = score
+                    scored.append(module)
+
+            modules = sorted(scored, key=lambda m: (-m["score"], m["name"].casefold()))
 
         elif selectedCategory != "__recent__":
             modules.sort(key=lambda m: m["name"].lower())
@@ -660,7 +551,7 @@ class ModuleBrowser(QDialog):
             item = QListWidgetItem()
             item.setData(Qt.UserRole, m["filepath"])
             card = ModuleCardWidget(
-                m["name"], m["filepath"], score=m["score"], dependencyPath=m["dependencyPath"]
+                m["name"], m["filepath"], dependencyPath=m["dependencyPath"]
             )
             item.setSizeHint(card.sizeHint())
             self.modulesList.addItem(item)
@@ -683,7 +574,7 @@ class ModuleBrowser(QDialog):
             self.docBrowser.clear()
             return
 
-        doc = getDocFromFile(card.filepath)
+        doc = getModuleDoc(card.filepath) or ""
         self.docBrowser.setDoc(doc)
 
     def addSelectedModule(self):
@@ -702,41 +593,44 @@ class ModuleBrowser(QDialog):
 
         self.moduleRequested.emit(filepath)
 
-    def _runSemanticSearch(self):
-        """Perform background semantic search using the current filter text."""
+    def _runModuleSearch(self):
+        """Search the current module list and discard previous results."""
         self.searchTimer.stop()
         query = self.searchWidget.text().strip()
-        if not query or query.startswith("/"):
-            self.semanticResults = []
-            self._rebuildModulesList()
-            return
+        self._currentSearchWorker = None
+        self.searchResults = None
+        if query:
+            paths = tuple(UidManager.uids().values())
+            roots = (settings.modulesPath, *settings.moduleDependenciesPaths)
+            worker = TaskWorker(partial(searchModules, query, paths=paths, roots=roots))
+            self._currentSearchWorker = worker
+            worker.succeeded.connect(self._onSearchFinished)
+            worker.failed.connect(logger.error)
+            worker.launch()
 
-        self._currentSearchWorker = SearchWorker(self.indexer, query, k=15)
-        self._currentSearchWorker.searchFinished.connect(self._onSemanticSearchFinished)
-        self._launchThread(self._currentSearchWorker)
-
-        self.semanticResults = []
         self._rebuildModulesList()
 
-    def _onSemanticSearchFinished(self, query: str, results: list[tuple[str, float]]):
-        """Handle results from the semantic search thread."""
-        if self.sender() is not self._currentSearchWorker or query != self.searchWidget.text().strip():
+    def _onSearchFinished(self, results: list[tuple[str, float]]):
+        """Only apply results from the current query and workspace."""
+        if self.sender() is not self._currentSearchWorker:
             return
-        self.semanticResults = results
+
+        self.searchResults = dict(results)
         self._rebuildModulesList()
 
     def _onMaskTextChanged(self, text: str):
-        if not text.strip():
-            self.searchTimer.stop()
-            self.semanticResults = []
-            self._rebuildModulesList()
-        else:
-            self.searchTimer.start(300)
-            self._rebuildModulesList()
+        """Update name matches immediately, then search paths and docs."""
+        self.searchTimer.stop()
+        self._currentSearchWorker = None
+        self.searchResults = None
+        if text.strip():
+            self.searchTimer.start(150)
+
+        self._rebuildModulesList()
 
     def _setupAutoReloadWatcher(self):
         self.modulesAutoReloadWatcher = DirectoryWatcher(
-            [settings.modulesPath],
+            [settings.modulesPath, *settings.moduleDependenciesPaths],
             filePatterns=["*" + ext for ext in MODULE_EXTS],
             debounceMs=700,
             recursive=True,

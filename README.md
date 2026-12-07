@@ -28,8 +28,8 @@ At its heart, Rig Builder operates on a **graph-based hierarchy of modules**:
 ## ✨ Key Features
 
 - **💼 Workspace Management** — Organize your work into isolated projects. Seamlessly switch between different toolsets, rigs, or automated pipelines while maintaining focused module hierarchies and persistent environment settings.
-- **🤖 Agentic AI Chat** — Enhanced Ollama integration with tool-calling capabilities. The AI can now perform semantic searches across modules, write code, add attributes, and much more!
-- **🔍 Semantic Module Indexing** — Intelligent search that understands the functionality of your scripts. Uses vector embeddings to find the right modules using natural language queries.
+- **🤖 Optional AI Commands** — Generate module documentation, describe a diff, or draft a commit message using your configured model.
+- **🔍 Module Search** — Search module names, paths, and documentation locally, including modules from workspace dependencies.
 - **🛰️ Automatic Host Detection** — Zero-configuration connectivity. Rig Builder automatically detects and connects to running instances of Maya, Blender, and Unreal Engine.
 - **📟 Integrated REPL** — A powerful, host-aware Python REPL for immediate feedback and interactive debugging within your current workspace.
 - **📜 Git-Backed Module History** — Built-in version control for every module change. Track every save, view granular diffs, and restore previous versions in seconds.
@@ -49,29 +49,37 @@ cd rigBuilder
 install.bat
 ```
 
-### 2. Ollama AI Setup (Optional)
-
-To enable Local AI Assistance and Semantic Search, install Ollama and pull the required models:
-
-1. **Download**: Install from [ollama.com](https://ollama.com/).
-2. **Setup**: Run the installer.
-3. **Pull Models**:
-   - For code assistance: `ollama pull your-favorite-model` (e.g., `codellama`, `llama3`).
-   - For semantic search (REQUIRED for indexing): `ollama pull nomic-embed-text`.
-
-   > **Note on Indexing**: Rig Builder automatically indexes your modules using vector embeddings. This allows you to search for modules using natural language (e.g., "how to build a spine").
-   >
-   > The default models can be customized via the `settings.json` file in your active workspace:
-   > - `ollamaModel`: Model for code generation (defaults to `gpt-oss:20b`).
-   > - `ollamaEmbeddingModel`: Model for semantic search (defaults to `nomic-embed-text`).
-
-### 3. Launch
+### 2. Launch
 
 Run Rig Builder using the launch script:
 
 ```bash
 run.bat
 ```
+
+### 3. AI Setup (Optional)
+
+Rig Builder accepts any endpoint that supports text requests through the OpenAI-compatible Chat Completions API. Profiles are shared across all workspaces. Each workspace chooses its own active profile.
+
+1. For a hosted provider, create an API key. [DeepSeek](https://platform.deepseek.com/api_keys) · [OpenAI](https://platform.openai.com/api-keys) · [Claude](https://platform.claude.com/docs/en/api/authentication) · [OpenRouter](https://openrouter.ai/settings/keys)
+2. Set the key as a user environment variable. On Windows, search for **Edit environment variables for your account**, add the variable under **User variables**, then reopen Rig Builder from a fresh launcher or terminal.
+3. Open **Workspace Manager ⚙️ → Manage LLM Profiles**. Use **Add Profile** to start from a provider template or choose **Custom**.
+4. Enter the Base URL, the provider's exact Model ID, the environment variable **name**, and the response language. The default language is English. Run **Test Connection**, then click **Save**. The test sends a short prompt and may incur the provider's standard charges.
+5. Select the workspace in **Workspace Manager** and choose a profile in **Active LLM Profile**.
+
+| Profile | Base URL | Example Model ID | Key variable |
+| --- | --- | --- | --- |
+| DeepSeek | `https://api.deepseek.com` | `deepseek-flash` | `DEEPSEEK_API_KEY` |
+| OpenAI (GPT) | `https://api.openai.com/v1` | `gpt-5.4-mini` | `OPENAI_API_KEY` |
+| Claude | `https://api.anthropic.com/v1` | `claude-haiku-5-5` | `ANTHROPIC_API_KEY` |
+| OpenRouter | `https://openrouter.ai/api/v1` | `anthropic/claude-haiku-4.5` | `OPENROUTER_API_KEY` |
+| Ollama | `http://127.0.0.1:11434/v1` | Choose a model from `ollama list` | Leave blank |
+
+For local Ollama, start its server and choose a model you have already downloaded. Test Connection runs a short request using that model. [Ollama API compatibility](https://docs.ollama.com/api/openai-compatibility)
+
+To try another model, add a profile and select it for the workspace. Editing a shared profile changes the model for every workspace that uses it. [OpenRouter model catalog](https://openrouter.ai/models) · [DeepSeek API documentation](https://api-docs.deepseek.com/)
+
+**Generate** in the save dialog, **AI summary** in the diff browser, and **Generate with AI** in the documentation menu send the relevant diff or module content to the selected provider when clicked. Use HTTPS for hosted providers. Select **Off** to disable AI requests while keeping module search and external MCP tools available. Workspaces without a saved selection start with AI off.
 
 ### 4. Host Setup (Connectivity)
 

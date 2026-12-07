@@ -1,50 +1,12 @@
-import asyncio
 import markdown
 from typing import Optional
 from pygments.formatters import HtmlFormatter
 
 from .qt import *
-from .. import ai
-from ..ai import engine
-from ..core.logger import logger
-
-activeWorkers = []
 
 # Generate pygments syntax coloring CSS rules once at module level
 _formatter = HtmlFormatter(style='monokai')
 highlighterCss = _formatter.get_style_defs('.codehilite') + "\n.codehilite { background-color: transparent !important; }"
-
-class DocGeneratorWorker(QThread):
-    """Background worker to fetch AI-generated documentation."""
-    finished = Signal(str)
-
-    def __init__(self, code: str, childrenDocs: str = "", parent=None):
-        super().__init__(parent)
-        self.code = code
-        self.childrenDocs = childrenDocs
-
-    def run(self):
-        async def _internal():
-            parts = []
-            if self.code:
-                parts.append(f"Module Code:\n{self.code}")
-            if self.childrenDocs:
-                parts.append(f"Children Modules Documentation:\n{self.childrenDocs}")
-
-            combinedText = "\n\n".join(parts)
-            if not combinedText:
-                return ""
-
-            summary = await ai.run("doc_generator", combinedText)
-            return summary
-
-        try:
-            summary = asyncio.run(_internal())
-            self.finished.emit(summary)
-        except Exception as e:
-            logger.error(f"Error generating documentation: {e}")
-            self.finished.emit("")
-
 
 class DocBrowser(QTextBrowser):
     """Generic markdown browser for displaying documentation with edit signals."""
@@ -187,13 +149,12 @@ class DocBrowser(QTextBrowser):
         editAction.setEnabled(not self._generating)
         editAction.triggered.connect(self.editRequested.emit)
 
-        if engine.isOllamaAvailable():
-            if self._generating:
-                genAction = menu.addAction("⌛ Generating...")
-                genAction.setEnabled(False)
-            else:
-                genAction = menu.addAction("✨ Generate with AI")
-                genAction.triggered.connect(self.generationRequested.emit)
+        if self._generating:
+            genAction = menu.addAction("⌛ Generating...")
+            genAction.setEnabled(False)
+        else:
+            genAction = menu.addAction("✨ Generate with AI")
+            genAction.triggered.connect(self.generationRequested.emit)
 
         menu.exec_(event.globalPos())
 

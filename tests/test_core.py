@@ -1,5 +1,4 @@
 import pytest
-import asyncio
 import os
 import tempfile
 import shutil
@@ -11,8 +10,8 @@ from rigBuilder.core import (
     ModuleNotFoundError, CopyJsonError, APIError,
     printError, printWarning, exitModule,
     APIRegistry)
+from rigBuilder.core.moduleSearch import searchModules
 from rigBuilder.core.uidManager import UidManager
-from rigBuilder.core.moduleIndexer import ModuleIndexer, engine
 from rigBuilder.core.settings import settings, RIG_BUILDER_USER_PATH
 from rigBuilder.core.utils import copyJson, relativePath
 from rigBuilder.host.runner import executeCode as executeHostCode, runModule
@@ -2123,149 +2122,19 @@ class TestPathAndSettings:
         assert UidManager.resolve(spec) == os.path.normpath(str(dependencyPath / "only_in_dependency.rb"))
         assert Module.loadModule(spec).uid() == module.uid()
 
-class TestModuleIndexer:
-    """Tests for semantic module indexing."""
+class TestModuleSearch:
+    @pytest.mark.parametrize("query", ["_", "skin_layers.rb", "deform/skin_layers.rb", "skin layers", "vertex weights"])
+    def testSearchMatchesLiteralNamesPathsAndDocs(self, tmp_path, query):
+        """Find a module by its literal identifier, relative path or documentation."""
+        folder = tmp_path / "deform"
+        folder.mkdir()
+        module = createModule("skin_layers")
+        module.setDoc("Edit vertex weights.")
+        path = str(folder / "skin_layers.rb")
+        module.saveToFile(path)
 
-    def testInvalidModuleDoesNotStopIndexingOthers(self, tmp_path, monkeypatch):
-        """A broken module is removed from the index while valid modules still update."""
-        modulesPath = tmp_path / "modules"
-        modulesPath.mkdir()
-        monkeypatch.setattr(UidManager, "_uids", UidManager._uids.copy())
-        monkeypatch.setattr(settings, "modulesPath", str(modulesPath))
-        monkeypatch.setattr(settings, "moduleDependenciesPaths", [])
-        monkeypatch.setattr(settings, "ollamaEmbeddingModel", "test-model")
-        monkeypatch.setattr(engine, "isOllamaAvailable", lambda: True)
+        assert [match for match, score in searchModules(query, paths=[path], roots=[str(tmp_path)])] == [path]
 
-        async def embed(text):
-            """Return a fixed embedding without calling Ollama."""
-            return [1.0]
-
-        monkeypatch.setattr(engine, "embed", embed)
-
-        broken = createModule("broken")
-        broken._uid = "broken_uid"
-        brokenPath = modulesPath / "broken.rb"
-        broken.saveToFile(str(brokenPath))
-
-        valid = createModule("valid")
-        valid._uid = "valid_uid"
-        validPath = modulesPath / "valid.rb"
-        valid.saveToFile(str(validPath))
-
-        indexer = ModuleIndexer()
-        asyncio.run(indexer.indexModules())
-        assert set(indexer.cache["modules"]) == {"broken_uid", "valid_uid"}
-
-        brokenPath.write_text('<module uid="broken_uid">', encoding="utf-8")
-        UidManager.sync()
-        asyncio.run(indexer.indexModules())
-
-        assert set(indexer.cache["modules"]) == {"valid_uid"}
-
-    def testIndexesDependenciesForSearchAndPrunesRemovedRoots(self, tmp_path, monkeypatch):
-        """Search includes dependency modules and drops them when their root is removed."""
-        modulesPath = tmp_path / "modules"
-        dependencyPath = tmp_path / "dependency"
-        modulesPath.mkdir()
-        dependencyPath.mkdir()
-
-        monkeypatch.setattr(UidManager, "_uids", UidManager._uids.copy())
-        monkeypatch.setattr(settings, "modulesPath", str(modulesPath))
-        monkeypatch.setattr(settings, "moduleDependenciesPaths", [str(dependencyPath)])
-        monkeypatch.setattr(settings, "ollamaEmbeddingModel", "test-model")
-        monkeypatch.setattr(engine, "isOllamaAvailable", lambda: True)
-        monkeypatch.setattr(engine, "cosineSimilarity", lambda _query, _module: 1.0)
-
-        indexedTexts = []
-
-        async def embed(text):
-            """Record embedding requests without calling Ollama."""
-            indexedTexts.append(text)
-            return [1.0]
-
-        monkeypatch.setattr(engine, "embed", embed)
-
-        ownedModule = createModule("owned_module")
-        ownedModule._uid = "owned_uid"
-        ownedPath = modulesPath / "owned_module.rb"
-        ownedModule.saveToFile(str(ownedPath))
-
-        dependencyModule = createModule("dependency_module")
-        dependencyModule._uid = "dependency_uid"
-        dependencyFile = dependencyPath / "dependency_module.rb"
-        dependencyModule.saveToFile(str(dependencyFile))
-        UidManager.sync()
-
-        indexer = ModuleIndexer()
-        asyncio.run(indexer.indexModules())
-
-        assert set(indexer.cache["modules"]) == {"owned_uid", "dependency_uid"}
-        assert len(indexedTexts) == 2
-        assert {path for path, _score in asyncio.run(indexer.search("module"))} == {
-            os.path.normpath(str(ownedPath)), os.path.normpath(str(dependencyFile))
-        }
-
-        asyncio.run(indexer.indexModules())
-        assert len(indexedTexts) == 3  # search embedded its query; unchanged files were skipped
-
-        indexer.cache["modules"]["owned_uid"].pop("path")  # Legacy cache entry.
-        asyncio.run(indexer.indexModules())
-        assert len(indexedTexts) == 4
-        assert indexer.cache["modules"]["owned_uid"]["path"] == os.path.normpath(str(ownedPath))
-
-        asyncio.run(indexer.indexModules())
-        assert len(indexedTexts) == 4
-
-        settings.moduleDependenciesPaths = []
-        UidManager.sync()
-        asyncio.run(indexer.indexModules())
-
-        assert set(indexer.cache["modules"]) == {"owned_uid"}
-        assert asyncio.run(indexer.search("module")) == [(os.path.normpath(str(ownedPath)), 1.0)]
-
-    def testIndexesWinningFileForDuplicateUid(self, tmp_path, monkeypatch):
-        """The index follows the same UID priority as module loading."""
-        modulesPath = tmp_path / "modules"
-        firstDependencyPath = tmp_path / "first"
-        secondDependencyPath = tmp_path / "second"
-        for path in (modulesPath, firstDependencyPath, secondDependencyPath):
-            path.mkdir()
-
-        monkeypatch.setattr(UidManager, "_uids", UidManager._uids.copy())
-        monkeypatch.setattr(settings, "modulesPath", str(modulesPath))
-        monkeypatch.setattr(settings, "moduleDependenciesPaths", [str(firstDependencyPath), str(secondDependencyPath)])
-        monkeypatch.setattr(settings, "ollamaEmbeddingModel", "test-model")
-        monkeypatch.setattr(engine, "isOllamaAvailable", lambda: True)
-
-        indexedTexts = []
-
-        async def embed(text):
-            """Record which module source was embedded."""
-            indexedTexts.append(text)
-            return [1.0]
-
-        monkeypatch.setattr(engine, "embed", embed)
-
-        for path, name in ((firstDependencyPath, "first"), (secondDependencyPath, "second")):
-            module = createModule(name)
-            module._uid = "shared_uid"
-            module.saveToFile(str(path / f"{name}.rb"))
-
-        UidManager.sync()
-        indexer = ModuleIndexer()
-        asyncio.run(indexer.indexModules())
-        assert indexer.cache["modules"]["shared_uid"]["path"] == os.path.normpath(
-            str(firstDependencyPath / "first.rb")
-        )
-
-        settings.moduleDependenciesPaths.reverse()
-        UidManager.sync()
-        asyncio.run(indexer.indexModules())
-
-        assert indexer.cache["modules"]["shared_uid"]["path"] == os.path.normpath(
-            str(secondDependencyPath / "second.rb")
-        )
-        assert len(indexedTexts) == 2
 
 class TestAPIRegistryMetaclass:
     """Additional tests for APIRegistry metaclass behaviour."""

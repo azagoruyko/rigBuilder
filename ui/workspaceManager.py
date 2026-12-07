@@ -4,10 +4,9 @@ from functools import partial
 from typing import Optional, Union
 
 from .qt import *
-from ..core.settings import (
-    settings, # global settings
-    Settings,
-)
+from .llmProfiles import LlmProfilesDialog
+from ..core.llmProfiles import loadLlmProfiles, saveLlmProfiles, saveWorkspaceProfile
+from ..core.settings import settings
 from ..core import workspace
 from ..core.workspace import Workspace
 from ..core.utils import replaceSpecialChars
@@ -20,7 +19,7 @@ def getWorkspace(name: str) -> Workspace:
     """Retrieve workspace from cache or load it."""
     if name in _workspaceCache:
         return _workspaceCache[name]
-    
+
     ws = Workspace.load(name)
     _workspaceCache[name] = ws
     return ws
@@ -67,6 +66,7 @@ class WorkspaceManagerDialog(QDialog):
         self.settingsGroup = QGroupBox("Workspace Settings")
         self.settingsGroup.setEnabled(False)
         self.settingsLayout = QFormLayout(self.settingsGroup)
+        self.settingsLayout.setRowWrapPolicy(QFormLayout.WrapLongRows)
 
         self.modulesPathEdit = QLineEdit()
         self.modulesPathEdit.setPlaceholderText("Path to modules folder...")
@@ -130,17 +130,15 @@ class WorkspaceManagerDialog(QDialog):
         self.persistContextCheck.toggled.connect(partial(self._onSettingChanged, "persistContext"))
         self.settingsLayout.addRow("Persist Context", self.persistContextCheck)
 
-        self.aiLanguageEdit = QLineEdit()
-        self.aiLanguageEdit.editingFinished.connect(partial(self._onLineEditChanged, "aiLanguage", self.aiLanguageEdit))
-        self.settingsLayout.addRow("AI Language:", self.aiLanguageEdit)
-
-        self.ollamaModelEdit = QLineEdit()
-        self.ollamaModelEdit.editingFinished.connect(partial(self._onLineEditChanged, "ollamaModel", self.ollamaModelEdit))
-        self.settingsLayout.addRow("Ollama Model:", self.ollamaModelEdit)
-
-        self.ollamaEmbeddingModelEdit = QLineEdit()
-        self.ollamaEmbeddingModelEdit.editingFinished.connect(partial(self._onLineEditChanged, "ollamaEmbeddingModel", self.ollamaEmbeddingModelEdit))
-        self.settingsLayout.addRow("Ollama Embedding Model:", self.ollamaEmbeddingModelEdit)
+        self.llmProfileCombo = QComboBox()
+        self.llmProfileCombo.currentIndexChanged.connect(self._onLlmProfileChanged)
+        self.llmProfilesButton = QPushButton("Manage LLM Profiles...")
+        self.llmProfilesButton.setToolTip("Edit LLM profiles shared by all workspaces")
+        self.llmProfilesButton.clicked.connect(self._onEditLlmProfiles)
+        llmProfileRow = QHBoxLayout()
+        llmProfileRow.addWidget(self.llmProfileCombo, 1)
+        llmProfileRow.addWidget(self.llmProfilesButton)
+        self.settingsLayout.addRow("Active LLM Profile", llmProfileRow)
 
         self.autoSaveIntervalSpin = QSpinBox()
         self.autoSaveIntervalSpin.setRange(1, 60)
@@ -180,11 +178,72 @@ class WorkspaceManagerDialog(QDialog):
         self.vscodeEdit.setText(ws.settings.vscode)
         self.trackHistoryCheck.setChecked(ws.settings.trackHistory)
         self.persistContextCheck.setChecked(ws.settings.persistContext)
-        self.aiLanguageEdit.setText(ws.settings.aiLanguage)
-        self.ollamaModelEdit.setText(ws.settings.ollamaModel)
-        self.ollamaEmbeddingModelEdit.setText(ws.settings.ollamaEmbeddingModel)
+        self._refreshLlmProfileChoices(ws)
         self.autoSaveIntervalSpin.setValue(ws.settings.autoSaveInterval)
         self._blockSettingsSignals = False
+
+    def _refreshLlmProfileChoices(self, ws: Workspace):
+        """Load the shared choices and show this workspace's selection."""
+        try:
+            profiles = loadLlmProfiles()
+        except (OSError, ValueError):
+            profiles = {}
+
+        with QSignalBlocker(self.llmProfileCombo):
+            self.llmProfileCombo.clear()
+            self.llmProfileCombo.addItem("Off", "")
+            for name in profiles:
+                self.llmProfileCombo.addItem(name, name)
+
+            self.llmProfileCombo.setCurrentIndex(max(0, self.llmProfileCombo.findData(ws.settings.llmProfile)))
+
+    def _setLlmProfile(self, ws: Workspace, name: str):
+        """Save a workspace's choice and update the running workspace if applicable."""
+        if name == ws.settings.llmProfile:
+            return
+
+        saveWorkspaceProfile(os.path.join(ws.folderPath(), "settings.json"), ws.settings.toDict(), name)
+        ws.settings.llmProfile = name
+        if ws.folderPath() == settings.workspacePath:
+            settings.llmProfile = name
+
+    def _onLlmProfileChanged(self):
+        """Apply the selection to the workspace shown in the manager."""
+        ws = self.selectedWorkspace()
+        try:
+            self._setLlmProfile(ws, self.llmProfileCombo.currentData())
+        except OSError:
+            QMessageBox.warning(self, "LLM Profiles", f"Could not save the active LLM profile for {ws.name}.")
+            self._refreshLlmProfileChoices(ws)
+
+    def _onEditLlmProfiles(self):
+        """Edit shared profile definitions without changing valid workspace selections."""
+        ws = self.selectedWorkspace()
+        try:
+            profiles = loadLlmProfiles()
+        except (OSError, ValueError):
+            QMessageBox.warning(self, "LLM Profiles", "Could not read the shared LLM profiles.")
+            return
+
+        dialog = LlmProfilesDialog(profiles, ws.settings.llmProfile, parent=self)
+        if dialog.exec() != QDialog.Accepted or dialog.profiles == profiles:
+            return
+
+        try:
+            saveLlmProfiles(dialog.profiles)
+        except OSError:
+            QMessageBox.warning(self, "LLM Profiles", "Could not save the shared LLM profiles.")
+            return
+
+        removed = profiles.keys() - dialog.profiles.keys()
+        for cachedWs in _workspaceCache.values():
+            if cachedWs.settings.llmProfile in removed:
+                try:
+                    self._setLlmProfile(cachedWs, "")
+                except OSError:
+                    QMessageBox.warning(self, "LLM Profiles", f"Could not clear the old LLM profile selection for {cachedWs.name}.")
+
+        self._refreshLlmProfileChoices(ws)
 
     def _onSettingChanged(self, key, value):
         """Save a workspace setting and apply it if the workspace is active."""
