@@ -5,7 +5,7 @@ from fastmcp import FastMCP
 
 MCP_DIRECTORY = os.path.dirname(os.path.abspath(__file__))
 sys.path.append(MCP_DIRECTORY)
-with open(os.path.join(os.path.dirname(MCP_DIRECTORY), "ai", "prompt.md"), "r", encoding="utf-8") as f:
+with open(os.path.join(MCP_DIRECTORY, "prompt.md"), "r", encoding="utf-8") as f:
     CHAT_PROMPT = f.read()
 
 # Initialize MCP Server
