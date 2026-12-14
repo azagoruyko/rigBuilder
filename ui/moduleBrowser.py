@@ -9,6 +9,7 @@ import markdown
 
 from .docBrowser import DocBrowser
 from .qt import *
+from ..core import Module
 from ..core.uidManager import UidManager
 from ..core.settings import settings, MODULE_EXTS, RIG_BUILDER_PATH, RIG_BUILDER_USER_PATH
 from ..core.utils import relativePath
@@ -174,6 +175,7 @@ class ModuleBrowser(QDialog):
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
 
         self._dependencyCategoryPaths = {}
+        self._dependencyModulePaths = []
 
         # Dialog main layout
         self.dialogLayout = QVBoxLayout(self)
@@ -298,6 +300,11 @@ class ModuleBrowser(QDialog):
         self.docBrowser.setDoc("")
 
         UidManager.sync()
+        self._dependencyModulePaths = [
+            path
+            for root in settings.moduleDependenciesPaths
+            for path in Module.listModules(root)
+        ]
 
         self._rebuildCategoryList()
         self._rebuildModulesList()
@@ -438,7 +445,7 @@ class ModuleBrowser(QDialog):
     def _getAvailableModules(self) -> dict[str, dict]:
         """Return dict mapping normpath -> module info dict."""
         modules = {}
-        for filepath in UidManager.uids().values():
+        for filepath in dict.fromkeys((*UidManager.uids().values(), *self._dependencyModulePaths)):
             location = _getModuleLocation(filepath)
             if not location:
                 continue
