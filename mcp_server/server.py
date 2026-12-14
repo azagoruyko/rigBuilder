@@ -164,7 +164,7 @@ def query_module(query: str, k: int = 5) -> str:
         
     out = f"Search results for '{query}':\n"
     for r in results:
-        out += f"- {r['name']} (Path: {r['path']}, Score: {r['score']:.2f})\n"
+        out += f"- {r['name']} (Path: {r['path']})\n"
 
     return out
 

@@ -38,9 +38,11 @@ def _searchText(text: str) -> str:
     return " ".join(re.findall(r"[^\W_]+", text.casefold()))
 
 
-def searchModules(query: str, k: int | None = None, *, paths=None, roots=None) -> list[tuple[str, float]]:
-    """Rank the active workspace's modules by name, path, and documentation."""
-    query = query.strip().replace("\\", "/")
+def searchModules(
+    query: str, k: int | None = None, *, paths=None, roots=None, namesOnly: bool = False
+) -> list[str]:
+    """Find modules case-insensitively and return paths in name order."""
+    query = query.strip().replace("\\", "/").casefold()
     if not query or (k is not None and k <= 0):
         return []
 
@@ -50,7 +52,6 @@ def searchModules(query: str, k: int | None = None, *, paths=None, roots=None) -
     if roots is None:
         roots = (settings.modulesPath, *settings.moduleDependenciesPaths)
 
-    literal = query.casefold()
     normalized = _searchText(query)
     terms = set(normalized.split())
     results = []
@@ -58,6 +59,12 @@ def searchModules(query: str, k: int | None = None, *, paths=None, roots=None) -
         filename = os.path.basename(path)
         name = os.path.splitext(filename)[0]
         normalizedName = _searchText(name)
+        if query == filename.casefold() or query in name.casefold() or (normalized and normalized in normalizedName):
+            results.append(path)
+            continue
+        if namesOnly:
+            continue
+
         location = path
         for root in roots:
             location = relativePath(path, root)
@@ -66,23 +73,15 @@ def searchModules(query: str, k: int | None = None, *, paths=None, roots=None) -
 
         location = location.replace("\\", "/")
         normalizedLocation = _searchText(os.path.splitext(location)[0])
-        if literal in (name.casefold(), filename.casefold()) or (normalized and normalized == normalizedName):
-            score = 1.0
-        elif literal in name.casefold() or (normalized and normalized in normalizedName):
-            score = 0.9
-        elif literal in location.casefold() or (normalized and normalized in normalizedLocation):
-            score = 0.75
-        else:
-            if not terms:
-                continue
+        if query in location.casefold() or (normalized and normalized in normalizedLocation):
+            results.append(path)
+            continue
+        if not terms:
+            continue
 
-            doc = getModuleDoc(path)
-            if doc is None or not terms.issubset(f"{normalizedLocation} {_searchText(doc)}".split()):
-                continue
+        doc = getModuleDoc(path)
+        if doc is not None and terms.issubset(f"{normalizedLocation} {_searchText(doc)}".split()):
+            results.append(path)
 
-            score = 0.6
-
-        results.append((path, score))
-
-    results.sort(key=lambda item: (-item[1], os.path.basename(item[0]).casefold(), item[0].casefold()))
+    results.sort(key=lambda path: (os.path.basename(path).casefold(), path.casefold()))
     return results[:k]

@@ -4,17 +4,14 @@ from __future__ import annotations
 
 import os
 import subprocess
-from functools import partial
 from typing import Optional
 import markdown
 
 from .docBrowser import DocBrowser
 from .qt import *
-from .utils import TaskWorker
 from ..core.uidManager import UidManager
 from ..core.settings import settings, MODULE_EXTS, RIG_BUILDER_PATH, RIG_BUILDER_USER_PATH
 from ..core.utils import relativePath
-from ..core.logger import logger
 from .fileTracker import DirectoryWatcher
 from ..core.moduleSearch import getModuleDoc, searchModules
 
@@ -176,9 +173,7 @@ class ModuleBrowser(QDialog):
 
         self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
 
-        self.searchResults = None
         self._dependencyCategoryPaths = {}
-        self._currentSearchWorker = None
 
         # Dialog main layout
         self.dialogLayout = QVBoxLayout(self)
@@ -206,8 +201,8 @@ class ModuleBrowser(QDialog):
 
         # Header: search widget
         self.searchWidget = QLineEdit()
-        self.searchWidget.setPlaceholderText("Search name, path, or docs...")
-        self.searchWidget.textChanged.connect(self._onMaskTextChanged)
+        self.searchWidget.setPlaceholderText("Search by name...")
+        self.searchWidget.textChanged.connect(self._rebuildModulesList)
         self.searchWidget.returnPressed.connect(self.addSelectedModule)
         contentLayout.addWidget(self.searchWidget)
 
@@ -264,11 +259,6 @@ class ModuleBrowser(QDialog):
         self.splitter.setSizes([220, 260, 360])
 
 
-        # Setup Timers
-        self.searchTimer = QTimer(self)
-        self.searchTimer.setSingleShot(True)
-        self.searchTimer.timeout.connect(self._runModuleSearch)
-
         # Install event filter on search widget to intercept Up/Down arrows
         self.searchWidget.installEventFilter(self)
 
@@ -309,9 +299,8 @@ class ModuleBrowser(QDialog):
 
         UidManager.sync()
 
-        self.searchResults = None
         self._rebuildCategoryList()
-        self._runModuleSearch()
+        self._rebuildModulesList()
         self.modulesReloaded.emit()
 
     def _rebuildCategoryList(self):
@@ -463,7 +452,6 @@ class ModuleBrowser(QDialog):
                 "filepath": filepath,
                 "path": filepath,
                 "category": cat,
-                "score": 0.0,
                 "dependency": isDependency,
                 "dependencyRoot": rootPath if isDependency else "",
                 "dependencyPath": getModuleDisplayPath(filepath) if isDependency else "",
@@ -491,7 +479,7 @@ class ModuleBrowser(QDialog):
     def _rebuildModulesList(self):
         catItem = self.categoryList.currentItem()
         selectedCategory = catItem.data(0, Qt.UserRole) if catItem else None
-        searchQuery = self.searchWidget.text().strip().casefold()
+        searchQuery = self.searchWidget.text().strip()
 
         # Save current module selection
         curItem = self.modulesList.currentItem()
@@ -529,19 +517,8 @@ class ModuleBrowser(QDialog):
 
         # 2. Search Filter & Sort
         if searchQuery:
-            scored = []
-            for module in modules:
-                if self.searchResults is None:
-                    score = 1.0 if searchQuery in module["name"].casefold() else 0.0
-                else:
-                    score = self.searchResults.get(module["filepath"], 0.0)
-
-                if score:
-                    module["score"] = score
-                    scored.append(module)
-
-            modules = sorted(scored, key=lambda m: (-m["score"], m["name"].casefold()))
-
+            matches = searchModules(searchQuery, paths=[m["filepath"] for m in modules], namesOnly=True)
+            modules = [modulesMap[os.path.normpath(path)] for path in matches]
         elif selectedCategory != "__recent__":
             modules.sort(key=lambda m: m["name"].lower())
 
@@ -592,41 +569,6 @@ class ModuleBrowser(QDialog):
         self.close()
 
         self.moduleRequested.emit(filepath)
-
-    def _runModuleSearch(self):
-        """Search the current module list and discard previous results."""
-        self.searchTimer.stop()
-        query = self.searchWidget.text().strip()
-        self._currentSearchWorker = None
-        self.searchResults = None
-        if query:
-            paths = tuple(UidManager.uids().values())
-            roots = (settings.modulesPath, *settings.moduleDependenciesPaths)
-            worker = TaskWorker(partial(searchModules, query, paths=paths, roots=roots))
-            self._currentSearchWorker = worker
-            worker.succeeded.connect(self._onSearchFinished)
-            worker.failed.connect(logger.error)
-            worker.launch()
-
-        self._rebuildModulesList()
-
-    def _onSearchFinished(self, results: list[tuple[str, float]]):
-        """Only apply results from the current query and workspace."""
-        if self.sender() is not self._currentSearchWorker:
-            return
-
-        self.searchResults = dict(results)
-        self._rebuildModulesList()
-
-    def _onMaskTextChanged(self, text: str):
-        """Update name matches immediately, then search paths and docs."""
-        self.searchTimer.stop()
-        self._currentSearchWorker = None
-        self.searchResults = None
-        if text.strip():
-            self.searchTimer.start(150)
-
-        self._rebuildModulesList()
 
     def _setupAutoReloadWatcher(self):
         self.modulesAutoReloadWatcher = DirectoryWatcher(

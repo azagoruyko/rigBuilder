@@ -85,8 +85,8 @@ class RigBuilderAPI:
         
         return {
             "results": [
-                {"path": p, "score": s, "name": os.path.splitext(os.path.basename(p))[0]} 
-                for p, s in results
+                {"path": path, "name": os.path.splitext(os.path.basename(path))[0]}
+                for path in results
             ]
         }
 

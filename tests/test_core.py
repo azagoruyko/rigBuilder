@@ -2123,9 +2123,18 @@ class TestPathAndSettings:
         assert Module.loadModule(spec).uid() == module.uid()
 
 class TestModuleSearch:
-    @pytest.mark.parametrize("query", ["_", "skin_layers.rb", "deform/skin_layers.rb", "skin layers", "vertex weights"])
-    def testSearchMatchesLiteralNamesPathsAndDocs(self, tmp_path, query):
-        """Find a module by its literal identifier, relative path or documentation."""
+    @pytest.mark.parametrize(
+        "query, matchesName",
+        [
+            ("_", True),
+            ("SKIN_LAYERS.RB", True),
+            ("DeFoRm/SKIN_LAYERS.RB", False),
+            ("sKin lAyErS", True),
+            ("vErTeX wEiGhTs", False),
+        ],
+    )
+    def testSearchMatchesLiteralNamesPathsAndDocs(self, tmp_path, query, matchesName):
+        """Restrict browser searches to names while preserving general search."""
         folder = tmp_path / "deform"
         folder.mkdir()
         module = createModule("skin_layers")
@@ -2133,7 +2142,8 @@ class TestModuleSearch:
         path = str(folder / "skin_layers.rb")
         module.saveToFile(path)
 
-        assert [match for match, score in searchModules(query, paths=[path], roots=[str(tmp_path)])] == [path]
+        assert searchModules(query, paths=[path], roots=[str(tmp_path)]) == [path]
+        assert searchModules(query, paths=[path], namesOnly=True) == ([path] if matchesName else [])
 
 
 class TestAPIRegistryMetaclass:
